@@ -1,0 +1,469 @@
+Instruction: Create a  LLM based application through which the documents will be uploaded and then the data extraction would happen and then the LLM will give the responses based on the documents provided. If there is a question asked without the context then the application will search the internet to look for the answers and then give the response. the application is made in monolithic structure where the functionalities of the application is separated in separate files and the application is based on langchain and fastapi. use huggingface hub models instead of OpenAI model where I will set the hugging face token name as HF_TOKEN.Below is the given code update the code and fix any error if needed.
+
+# requirements.txt
+fastapi==0.104.1
+uvicorn==0.24.0
+python-multipart==0.0.6
+langchain==0.1.0
+langchain-community==0.0.10
+langchain-openai==0.0.2
+chromadb==0.4.18
+pypdf2==3.0.1
+python-docx==1.1.0
+sentence-transformers==2.2.2
+requests==2.31.0
+beautifulsoup4==4.12.2
+openai==1.6.1
+python-dotenv==1.0.0
+pydantic==2.5.0
+
+# main.py
+from fastapi import FastAPI, File, UploadFile, HTTPException
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel
+from typing import List, Optional
+import os
+from dotenv import load_dotenv
+
+from services.document_service import DocumentService
+from services.llm_service import LLMService
+from services.web_search_service import WebSearchService
+from services.vector_store_service import VectorStoreService
+
+load_dotenv()
+
+app = FastAPI(title="Document Processing LLM Application", version="1.0.0")
+
+# Initialize services
+document_service = DocumentService()
+vector_store_service = VectorStoreService()
+llm_service = LLMService()
+web_search_service = WebSearchService()
+
+class QueryRequest(BaseModel):
+    question: str
+    use_context: bool = True
+
+class QueryResponse(BaseModel):
+    answer: str
+    source: str  # "document" or "web_search"
+    sources: Optional[List[str]] = None
+
+@app.post("/upload-documents/")
+async def upload_documents(files: List[UploadFile] = File(...)):
+    """Upload and process multiple documents"""
+    try:
+        results = []
+        for file in files:
+            # Save uploaded file temporarily
+            temp_path = f"temp_{file.filename}"
+            with open(temp_path, "wb") as buffer:
+                content = await file.read()
+                buffer.write(content)
+            
+            # Extract text from document
+            text = document_service.extract_text(temp_path, file.filename)
+            
+            # Process and store in vector database
+            chunks = document_service.chunk_text(text)
+            vector_store_service.add_documents(chunks, file.filename)
+            
+            # Clean up temporary file
+            os.remove(temp_path)
+            
+            results.append({
+                "filename": file.filename,
+                "chunks_created": len(chunks),
+                "status": "processed"
+            })
+        
+        return JSONResponse(content={"results": results})
+    
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+@app.post("/query/", response_model=QueryResponse)
+async def query_documents(request: QueryRequest):
+    """Query the system with context from documents or web search"""
+    try:
+        if request.use_context:
+            # First try to find relevant documents
+            relevant_docs = vector_store_service.similarity_search(request.question)
+            
+            if relevant_docs:
+                # Generate response using document context
+                context = "\n".join([doc.page_content for doc in relevant_docs])
+                answer = llm_service.generate_response_with_context(
+                    request.question, context
+                )
+                
+                sources = list(set([doc.metadata.get('source', 'Unknown') 
+                                 for doc in relevant_docs]))
+                
+                return QueryResponse(
+                    answer=answer,
+                    source="document",
+                    sources=sources
+                )
+        
+        # If no relevant documents found or use_context is False, use web search
+        search_results = web_search_service.search(request.question)
+        web_context = web_search_service.extract_context_from_results(search_results)
+        
+        if web_context:
+            answer = llm_service.generate_response_with_context(
+                request.question, web_context
+            )
+            return QueryResponse(
+                answer=answer,
+                source="web_search",
+                sources=[result.get('url', '') for result in search_results[:3]]
+            )
+        else:
+            # Fallback to general LLM response
+            answer = llm_service.generate_general_response(request.question)
+            return QueryResponse(
+                answer=answer,
+                source="llm_knowledge",
+                sources=None
+            )
+    
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+@app.get("/documents/")
+async def list_documents():
+    """List all processed documents"""
+    return vector_store_service.get_document_list()
+
+@app.delete("/documents/{filename}")
+async def delete_document(filename: str):
+    """Delete a specific document from the vector store"""
+    try:
+        vector_store_service.delete_document(filename)
+        return {"message": f"Document {filename} deleted successfully"}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+@app.get("/health")
+async def health_check():
+    """Health check endpoint"""
+    return {"status": "healthy"}
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run(app, host="0.0.0.0", port=8000)
+
+# services/document_service.py
+import PyPDF2
+from docx import Document
+from langchain.text_splitter import RecursiveCharacterTextSplitter
+from typing import List
+import os
+
+class DocumentService:
+    def __init__(self):
+        self.text_splitter = RecursiveCharacterTextSplitter(
+            chunk_size=1000,
+            chunk_overlap=200,
+            length_function=len,
+        )
+    
+    def extract_text(self, file_path: str, filename: str) -> str:
+        """Extract text from various document formats"""
+        file_extension = filename.lower().split('.')[-1]
+        
+        if file_extension == 'pdf':
+            return self._extract_from_pdf(file_path)
+        elif file_extension in ['docx', 'doc']:
+            return self._extract_from_docx(file_path)
+        elif file_extension == 'txt':
+            return self._extract_from_txt(file_path)
+        else:
+            raise ValueError(f"Unsupported file format: {file_extension}")
+    
+    def _extract_from_pdf(self, file_path: str) -> str:
+        """Extract text from PDF file"""
+        text = ""
+        with open(file_path, 'rb') as file:
+            pdf_reader = PyPDF2.PdfReader(file)
+            for page in pdf_reader.pages:
+                text += page.extract_text() + "\n"
+        return text
+    
+    def _extract_from_docx(self, file_path: str) -> str:
+        """Extract text from DOCX file"""
+        doc = Document(file_path)
+        text = ""
+        for paragraph in doc.paragraphs:
+            text += paragraph.text + "\n"
+        return text
+    
+    def _extract_from_txt(self, file_path: str) -> str:
+        """Extract text from TXT file"""
+        with open(file_path, 'r', encoding='utf-8') as file:
+            return file.read()
+    
+    def chunk_text(self, text: str) -> List[str]:
+        """Split text into chunks for processing"""
+        return self.text_splitter.split_text(text)
+
+# services/vector_store_service.py
+import chromadb
+from langchain.vectorstores import Chroma
+from langchain.embeddings import SentenceTransformerEmbeddings
+from langchain.schema import Document
+from typing import List, Dict, Any
+import os
+
+class VectorStoreService:
+    def __init__(self):
+        self.embeddings = SentenceTransformerEmbeddings(
+            model_name="all-MiniLM-L6-v2"
+        )
+        
+        # Initialize ChromaDB
+        self.persist_directory = "./chroma_db"
+        os.makedirs(self.persist_directory, exist_ok=True)
+        
+        self.vector_store = Chroma(
+            persist_directory=self.persist_directory,
+            embedding_function=self.embeddings,
+            collection_name="documents"
+        )
+    
+    def add_documents(self, texts: List[str], source: str):
+        """Add document chunks to vector store"""
+        documents = []
+        for i, text in enumerate(texts):
+            doc = Document(
+                page_content=text,
+                metadata={
+                    "source": source,
+                    "chunk_id": i
+                }
+            )
+            documents.append(doc)
+        
+        self.vector_store.add_documents(documents)
+        self.vector_store.persist()
+    
+    def similarity_search(self, query: str, k: int = 5) -> List[Document]:
+        """Search for similar documents"""
+        return self.vector_store.similarity_search(query, k=k)
+    
+    def get_document_list(self) -> Dict[str, Any]:
+        """Get list of all documents in the vector store"""
+        try:
+            collection = self.vector_store._collection
+            all_docs = collection.get()
+            
+            sources = set()
+            if 'metadatas' in all_docs and all_docs['metadatas']:
+                for metadata in all_docs['metadatas']:
+                    if metadata and 'source' in metadata:
+                        sources.add(metadata['source'])
+            
+            return {
+                "total_documents": len(sources),
+                "document_sources": list(sources),
+                "total_chunks": len(all_docs.get('ids', []))
+            }
+        except Exception as e:
+            return {"error": str(e)}
+    
+    def delete_document(self, source: str):
+        """Delete all chunks of a specific document"""
+        try:
+            collection = self.vector_store._collection
+            all_docs = collection.get()
+            
+            ids_to_delete = []
+            if 'metadatas' in all_docs and all_docs['metadatas']:
+                for i, metadata in enumerate(all_docs['metadatas']):
+                    if metadata and metadata.get('source') == source:
+                        ids_to_delete.append(all_docs['ids'][i])
+            
+            if ids_to_delete:
+                collection.delete(ids=ids_to_delete)
+                self.vector_store.persist()
+        except Exception as e:
+            raise Exception(f"Error deleting document: {str(e)}")
+
+# services/llm_service.py
+from langchain.llms import OpenAI
+from langchain.chat_models import ChatOpenAI
+from langchain.prompts import PromptTemplate
+from langchain.chains import LLMChain
+import os
+
+class LLMService:
+    def __init__(self):
+        # Initialize OpenAI LLM
+        self.llm = ChatOpenAI(
+            model="gpt-3.5-turbo",
+            temperature=0.7,
+            openai_api_key=os.getenv("OPENAI_API_KEY")
+        )
+        
+        # Prompt templates
+        self.context_prompt = PromptTemplate(
+            input_variables=["context", "question"],
+            template="""
+            Based on the following context, please answer the question. If the context doesn't contain 
+            enough information to answer the question completely, please say so and provide what 
+            information you can from the context.
+
+            Context: {context}
+
+            Question: {question}
+
+            Answer:
+            """
+        )
+        
+        self.general_prompt = PromptTemplate(
+            input_variables=["question"],
+            template="""
+            Please answer the following question based on your general knowledge:
+
+            Question: {question}
+
+            Answer:
+            """
+        )
+        
+        # Initialize chains
+        self.context_chain = LLMChain(llm=self.llm, prompt=self.context_prompt)
+        self.general_chain = LLMChain(llm=self.llm, prompt=self.general_prompt)
+    
+    def generate_response_with_context(self, question: str, context: str) -> str:
+        """Generate response using provided context"""
+        try:
+            response = self.context_chain.run(context=context, question=question)
+            return response.strip()
+        except Exception as e:
+            return f"Error generating response: {str(e)}"
+    
+    def generate_general_response(self, question: str) -> str:
+        """Generate response using general LLM knowledge"""
+        try:
+            response = self.general_chain.run(question=question)
+            return response.strip()
+        except Exception as e:
+            return f"Error generating response: {str(e)}"
+
+# services/web_search_service.py
+import requests
+from bs4 import BeautifulSoup
+from typing import List, Dict, Any
+import os
+
+class WebSearchService:
+    def __init__(self):
+        # You can integrate with various search APIs like Bing, Google Custom Search, etc.
+        # For this example, we'll use a simple web scraping approach
+        self.headers = {
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36'
+        }
+    
+    def search(self, query: str, num_results: int = 5) -> List[Dict[str, Any]]:
+        """
+        Search the web for the given query
+        Note: In production, you should use proper search APIs like Google Custom Search or Bing
+        """
+        try:
+            # This is a simplified example. In production, use proper search APIs
+            search_url = f"https://duckduckgo.com/html/?q={query}"
+            
+            response = requests.get(search_url, headers=self.headers, timeout=10)
+            if response.status_code != 200:
+                return []
+            
+            soup = BeautifulSoup(response.text, 'html.parser')
+            results = []
+            
+            # Parse DuckDuckGo results (simplified)
+            for result in soup.find_all('div', class_='result')[:num_results]:
+                title_elem = result.find('a', class_='result__a')
+                snippet_elem = result.find('a', class_='result__snippet')
+                
+                if title_elem and snippet_elem:
+                    results.append({
+                        'title': title_elem.get_text().strip(),
+                        'url': title_elem.get('href', ''),
+                        'snippet': snippet_elem.get_text().strip()
+                    })
+            
+            return results
+        
+        except Exception as e:
+            print(f"Search error: {str(e)}")
+            return []
+    
+    def extract_context_from_results(self, search_results: List[Dict[str, Any]]) -> str:
+        """Extract and combine context from search results"""
+        if not search_results:
+            return ""
+        
+        context_parts = []
+        for i, result in enumerate(search_results[:3], 1):
+            context_part = f"Source {i}: {result.get('title', '')}\n{result.get('snippet', '')}\n"
+            context_parts.append(context_part)
+        
+        return "\n".join(context_parts)
+    
+    def fetch_webpage_content(self, url: str) -> str:
+        """Fetch and extract text content from a webpage"""
+        try:
+            response = requests.get(url, headers=self.headers, timeout=10)
+            if response.status_code == 200:
+                soup = BeautifulSoup(response.text, 'html.parser')
+                
+                # Remove script and style elements
+                for script in soup(["script", "style"]):
+                    script.decompose()
+                
+                # Get text content
+                text = soup.get_text()
+                
+                # Clean up the text
+                lines = (line.strip() for line in text.splitlines())
+                chunks = (phrase.strip() for line in lines for phrase in line.split("  "))
+                text = ' '.join(chunk for chunk in chunks if chunk)
+                
+                return text[:2000]  # Limit to first 2000 characters
+        except Exception as e:
+            print(f"Error fetching webpage content: {str(e)}")
+        
+        return ""
+
+# config/settings.py
+import os
+from dotenv import load_dotenv
+
+load_dotenv()
+
+class Settings:
+    # OpenAI Configuration
+    OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
+    
+    # Vector Store Configuration
+    CHROMA_PERSIST_DIRECTORY = "./chroma_db"
+    
+    # Document Processing Configuration
+    MAX_CHUNK_SIZE = 1000
+    CHUNK_OVERLAP = 200
+    
+    # Web Search Configuration
+    MAX_SEARCH_RESULTS = 5
+    
+    # API Configuration
+    API_HOST = "0.0.0.0"
+    API_PORT = 8000
+
+settings = Settings()
+
+# .env (example file)
+# OPENAI_API_KEY=your_openai_api_key_here
+# Add other environment variables as needed
