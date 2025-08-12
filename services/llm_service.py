@@ -58,3 +58,4 @@ class LLMService:
             return response.strip()
         except Exception as e:
             return f"Error generating response: {str(e)}"
+
