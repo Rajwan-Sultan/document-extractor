@@ -10,6 +10,8 @@ from services.document_service import DocumentService
 from services.llm_service import LLMService
 from services.web_search_service import WebSearchService
 from services.vector_store_service import VectorStoreService
+import warnings
+warnings.filterwarnings("ignore")
 
 load_dotenv()
 
@@ -29,6 +31,11 @@ class QueryResponse(BaseModel):
     answer: str
     source: str  # "document" or "web_search"
     sources: Optional[List[str]] = None
+
+@app.get("/")
+async def root():
+    """Root endpoint"""
+    return {"message": "Welcome to the Document Processing LLM Application"}
 
 @app.post("/upload-documents/")
 async def upload_documents(files: List[UploadFile] = File(...)):

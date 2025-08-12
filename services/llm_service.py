@@ -163,10 +163,10 @@ class LLMService:
 
 
 # Test
-if __name__ == "__main__":
-    llm_service = LLMService()
-    context = "AI is revolutionizing the tech industry. It has applications in healthcare, finance, and more."
-    question = "How is AI transforming healthcare?"
-    response = llm_service.generate_general_response(question)
-    print(response)
+# if __name__ == "__main__":
+#     llm_service = LLMService()
+#     context = "AI is revolutionizing the tech industry. It has applications in healthcare, finance, and more."
+#     question = "How is AI transforming healthcare?"
+#     response = llm_service.generate_general_response(question)
+#     print(response)
 
